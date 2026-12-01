@@ -1999,6 +1999,109 @@ func TestStatusPeerCapabilities(t *testing.T) {
 	}
 }
 
+// TestStatusUsersFromNetmapDelta checks that Status reports the user profile
+// of a peer that arrived by netmap delta. The profiles of such peers land only
+// in the live map, so a Status that read netMap.UserProfiles — the frozen
+// snapshot from the last full netmap — left the CLI printing a numeric user ID.
+func TestStatusUsersFromNetmapDelta(t *testing.T) {
+	const (
+		userA = tailcfg.UserID(10)
+		userB = tailcfg.UserID(20)
+	)
+	b := newTestLocalBackend(t)
+	b.setNetMapLocked(&netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{
+			MachineAuthorized: true,
+			Addresses:         ipps("100.101.101.101"),
+		}).View(),
+		Peers: []tailcfg.NodeView{
+			(&tailcfg.Node{
+				ID:       1,
+				StableID: "peerA",
+				Key:      makeNodeKeyFromID(1),
+				User:     userA,
+				Hostinfo: (&tailcfg.Hostinfo{}).View(),
+			}).View(),
+		},
+		UserProfiles: map[tailcfg.UserID]tailcfg.UserProfileView{
+			userA: (&tailcfg.UserProfile{ID: userA, LoginName: "a@example.com"}).View(),
+		},
+	})
+
+	// A peer of a user with no other visible peer arrives on the incremental
+	// path: controlclient sends the profile to UpdateUserProfiles and the node
+	// through UpdateNetmapDelta, and neither touches netMap.UserProfiles.
+	if !b.UpdateUserProfiles(map[tailcfg.UserID]tailcfg.UserProfileView{
+		userB: (&tailcfg.UserProfile{ID: userB, LoginName: "b@example.com"}).View(),
+	}) {
+		t.Fatal("UpdateUserProfiles returned false")
+	}
+	muts, ok := netmap.MutationsFromMapResponse(&tailcfg.MapResponse{
+		PeersChanged: []*tailcfg.Node{{
+			ID:       2,
+			StableID: "peerB",
+			Key:      makeNodeKeyFromID(2),
+			User:     userB,
+			Hostinfo: (&tailcfg.Hostinfo{}).View(),
+		}},
+	}, time.Time{})
+	if !ok {
+		t.Fatal("MutationsFromMapResponse returned !ok")
+	}
+	if !b.UpdateNetmapDelta(muts) {
+		t.Fatal("UpdateNetmapDelta returned false")
+	}
+
+	st := b.Status()
+	for _, want := range []struct {
+		id    tailcfg.UserID
+		login string
+	}{
+		{userA, "a@example.com"},
+		{userB, "b@example.com"},
+	} {
+		switch up, ok := st.User[want.id]; {
+		case !ok:
+			t.Errorf("Status.User has no entry for user %v", want.id)
+		case up.LoginName != want.login:
+			t.Errorf("Status.User[%v].LoginName = %q; want %q", want.id, up.LoginName, want.login)
+		}
+	}
+}
+
+// TestStatusWithoutPeersSelfUserFromDelta checks that StatusWithoutPeers
+// reports a self user profile that was updated by delta. The WantPeers path
+// overwrites the self entry while populating peers, so only the peerless
+// callers (tailscale version, the web client, the k8s-proxy health check)
+// observe a stale profile.
+func TestStatusWithoutPeersSelfUserFromDelta(t *testing.T) {
+	const selfUser = tailcfg.UserID(30)
+	b := newTestLocalBackend(t)
+	b.setNetMapLocked(&netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{
+			MachineAuthorized: true,
+			Addresses:         ipps("100.101.101.101"),
+			User:              selfUser,
+		}).View(),
+		UserProfiles: map[tailcfg.UserID]tailcfg.UserProfileView{
+			selfUser: (&tailcfg.UserProfile{ID: selfUser, LoginName: "old@example.com"}).View(),
+		},
+	})
+	if !b.UpdateUserProfiles(map[tailcfg.UserID]tailcfg.UserProfileView{
+		selfUser: (&tailcfg.UserProfile{ID: selfUser, LoginName: "new@example.com"}).View(),
+	}) {
+		t.Fatal("UpdateUserProfiles returned false")
+	}
+
+	st := b.StatusWithoutPeers()
+	switch up, ok := st.User[selfUser]; {
+	case !ok:
+		t.Errorf("Status.User has no entry for self user %v", selfUser)
+	case up.LoginName != "new@example.com":
+		t.Errorf("Status.User[%v].LoginName = %q; want %q", selfUser, up.LoginName, "new@example.com")
+	}
+}
+
 func TestStatusStableTailnetID(t *testing.T) {
 	b := newTestLocalBackend(t)
 	for _, tt := range []struct {

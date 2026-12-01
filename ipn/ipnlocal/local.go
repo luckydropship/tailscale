@@ -1665,7 +1665,12 @@ func (b *LocalBackend) updateStatusLocked(sb *ipnstate.StatusBuilder) {
 	// callers can resolve the self node's owner to a login name.
 	// See https://github.com/tailscale/tailscale/issues/19894.
 	if nm != nil {
-		if up, ok := nm.UserProfiles[nm.User()]; ok {
+		// As in populatePeerStatusLocked, read the live profile rather than
+		// the frozen netMap.UserProfiles: a self profile updated by delta is
+		// otherwise stale here until the next full netmap. On the WantPeers
+		// path the loop below overwrites this entry anyway, but
+		// StatusWithoutPeers callers never reach it.
+		if up, ok := b.currentNode().UserByID(nm.User()); ok {
 			sb.AddUser(nm.User(), up)
 		}
 	}
@@ -1682,7 +1687,11 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 	if nm == nil {
 		return
 	}
-	for id, up := range nm.UserProfiles {
+	// Take the users from the live map, not netMap.UserProfiles: the latter
+	// is the frozen snapshot from the last full netmap, so a peer whose user
+	// first arrived in a delta would otherwise have no entry here and the CLI
+	// would print its numeric user ID.
+	for id, up := range cn.UserProfiles() {
 		sb.AddUser(id, up)
 	}
 	exitNodeID := b.pm.CurrentPrefs().ExitNodeID()
